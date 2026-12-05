@@ -1,17 +1,15 @@
 mod config;
-mod discord;
-mod ipc;
 mod net;
 mod scene;
+mod voice;
 
-use discord::{DiscordCmd, DiscordEvent};
 use lobby_shared::{audio::volume_for_distance, PeerInfo, ServerMsg};
 use macroquad::prelude::*;
 use net::{NetCmd, NetEvent};
 use scene::{AvatarView, World};
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::{PI, TAU};
-use std::sync::mpsc::Sender;
+use voice::Voice;
 
 struct Me {
     user_id: String,
@@ -37,8 +35,7 @@ struct Remote {
     anim: f32,
     dist: f32,
     vol: u32,
-    sent_vol: Option<u32>,
-    sent_at: f32,
+    last_voice: f32,
     goal: Option<(f32, f32)>, // uniquement pour les bots du mode démo
 }
 
@@ -57,8 +54,7 @@ impl Remote {
             anim: 0.0,
             dist: 0.0,
             vol: 100,
-            sent_vol: None,
-            sent_at: -10.0,
+            last_voice: -10.0,
             goal: None,
         }
     }
@@ -90,7 +86,7 @@ fn hsv_to_hex(h: f32, s: f32, v: f32) -> u32 {
     (to8(r) << 16) | (to8(g) << 8) | to8(b)
 }
 
-/// Couleur stable dérivée de l'identifiant Discord (même couleur chez tout le monde).
+/// Couleur stable dérivée de l'identifiant du joueur (même couleur chez tout le monde).
 fn color_from_id(id: &str) -> u32 {
     let mut h: u32 = 2166136261;
     for b in id.bytes() {
@@ -117,15 +113,6 @@ fn ascii(s: &str) -> String {
         .collect()
 }
 
-fn send_volume(d: &Option<Sender<DiscordCmd>>, user_id: &str, volume: u32) {
-    if let Some(tx) = d {
-        let _ = tx.send(DiscordCmd::SetVolume {
-            user_id: user_id.to_string(),
-            volume,
-        });
-    }
-}
-
 fn draw_label(text: &str, cx: f32, y: f32, size: f32, color: Color) {
     let d = measure_text(text, None, size as u16, 1.0);
     draw_rectangle(
@@ -143,16 +130,10 @@ async fn main() {
     prevent_quit();
     macroquad::rand::srand(macroquad::miniquad::date::now() as u64);
 
-    let (cfg, token_path, cfg_note) = config::load();
-    let demo = std::env::args().any(|a| a == "--demo") || cfg.discord.client_id.trim().is_empty();
+    let (cfg, cfg_note) = config::load();
+    let demo = std::env::args().any(|a| a == "--demo");
 
-    // ---- threads Discord + réseau
-    let (dcmd, devt) = if demo {
-        (None, None)
-    } else {
-        let (a, b) = discord::spawn(cfg.discord.clone(), token_path);
-        (Some(a), Some(b))
-    };
+    // ---- réseau
     let (ncmd, nevt) = if demo {
         (None, None)
     } else {
@@ -160,12 +141,31 @@ async fn main() {
         (Some(a), Some(b))
     };
 
+    // ---- identité aléatoire pour cette session + voix
+    let my_id = format!(
+        "u{:08x}{:08x}",
+        macroquad::rand::rand(),
+        macroquad::rand::rand()
+    );
+    let voice: Option<Voice> = match &ncmd {
+        Some(tx) => Some(Voice::new(tx.clone(), cfg.audio.mic_gain)),
+        None => None,
+    };
+    if let Some(tx) = &ncmd {
+        let _ = tx.send(NetCmd::Join {
+            room: cfg.room.clone(),
+            user_id: my_id.clone(),
+            name: cfg.name.clone(),
+            color: color_from_id(&my_id),
+        });
+    }
+
     // ---- état
     let world = World::new();
     let mut me = Me {
-        user_id: if demo { "demo-me".into() } else { String::new() },
-        name: if demo { "Moi".into() } else { "?".into() },
-        color: color_from_id("demo-me"),
+        user_id: if demo { "demo-me".into() } else { my_id.clone() },
+        name: if demo { "Moi".into() } else { cfg.name.clone() },
+        color: color_from_id(&if demo { "demo-me".to_string() } else { my_id.clone() }),
         x: 0.0,
         z: 10.0,
         yaw: PI,
@@ -174,8 +174,6 @@ async fn main() {
     };
     let mut peers: HashMap<String, Remote> = HashMap::new();
     let mut speaking: HashSet<String> = HashSet::new();
-    let mut room: Option<String> = None;
-    let mut discord_status = if demo { "desactive (mode demo)".to_string() } else { "...".to_string() };
     let mut net_status = if demo { "desactive (mode demo)".to_string() } else { "...".to_string() };
 
     if demo {
@@ -219,53 +217,25 @@ async fn main() {
             break;
         }
 
-        // ================= événements Discord
-        if let Some(rx) = &devt {
-            while let Ok(ev) = rx.try_recv() {
-                match ev {
-                    DiscordEvent::Status(s) => discord_status = s,
-                    DiscordEvent::Ready { user_id, name } => {
-                        me.color = color_from_id(&user_id);
-                        me.user_id = user_id;
-                        me.name = name;
-                    }
-                    DiscordEvent::Channel(ch) => {
-                        for (id, p) in peers.iter() {
-                            if p.sent_vol.is_some() {
-                                send_volume(&dcmd, id, 100);
-                            }
-                        }
-                        peers.clear();
-                        speaking.clear();
-                        room = ch.clone();
-                        if let Some(tx) = &ncmd {
-                            let _ = match ch {
-                                Some(r) => tx.send(NetCmd::Join {
-                                    room: r,
-                                    user_id: me.user_id.clone(),
-                                    name: me.name.clone(),
-                                    color: me.color,
-                                }),
-                                None => tx.send(NetCmd::Leave),
-                            };
-                        }
-                    }
-                    DiscordEvent::Speaking { user_id, speaking: on } => {
-                        if on {
-                            speaking.insert(user_id);
-                        } else {
-                            speaking.remove(&user_id);
-                        }
-                    }
-                }
-            }
-        }
-
         // ================= événements réseau
         if let Some(rx) = &nevt {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
                     NetEvent::Status(s) => net_status = s,
+                    NetEvent::Audio(frame) => {
+                        if let Some(&n) = frame.first() {
+                            let n = n as usize;
+                            if frame.len() > 1 + n {
+                                let id = String::from_utf8_lossy(&frame[1..1 + n]).to_string();
+                                if let Some(p) = peers.get_mut(&id) {
+                                    p.last_voice = now;
+                                    if let Some(v) = &voice {
+                                        v.push(&id, &frame[1 + n..]);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     NetEvent::Msg(msg) => match msg {
                         ServerMsg::Welcome { peers: list } => {
                             let keep: HashSet<String> =
@@ -276,10 +246,9 @@ async fn main() {
                                 .cloned()
                                 .collect();
                             for id in gone {
-                                if let Some(p) = peers.remove(&id) {
-                                    if p.sent_vol.is_some() {
-                                        send_volume(&dcmd, &id, 100);
-                                    }
+                                peers.remove(&id);
+                                if let Some(v) = &voice {
+                                    v.remove(&id);
                                 }
                             }
                             for info in list {
@@ -296,10 +265,9 @@ async fn main() {
                             }
                         }
                         ServerMsg::PeerLeft { user_id } => {
-                            if let Some(p) = peers.remove(&user_id) {
-                                if p.sent_vol.is_some() {
-                                    send_volume(&dcmd, &user_id, 100);
-                                }
+                            peers.remove(&user_id);
+                            if let Some(v) = &voice {
+                                v.remove(&user_id);
                             }
                         }
                         ServerMsg::PeerPos { user_id, x, z, yaw, moving } => {
@@ -318,6 +286,11 @@ async fn main() {
         // ================= entrées
         if is_key_pressed(KeyCode::P) {
             proximity = !proximity;
+        }
+        if is_key_pressed(KeyCode::M) {
+            if let Some(v) = &voice {
+                v.toggle_mute();
+            }
         }
         if is_key_pressed(KeyCode::F2) {
             pixelate = !pixelate;
@@ -428,7 +401,11 @@ async fn main() {
         }
 
         // ================= interpolation + volumes de proximité
+        speaking.clear();
         for (id, p) in peers.iter_mut() {
+            if now - p.last_voice < 0.35 {
+                speaking.insert(id.clone());
+            }
             let k = (dt * 12.0).min(1.0);
             p.x += (p.tx - p.x) * k;
             p.z += (p.tz - p.z) * k;
@@ -452,18 +429,14 @@ async fn main() {
                 100
             };
 
-            // On n'envoie à Discord que les changements significatifs, et pas trop souvent.
-            let need = match p.sent_vol {
-                None => p.vol != 100,
-                Some(s) => {
-                    (p.vol as i32 - s as i32).abs() >= 3
-                        || (p.vol != s && (p.vol == 0 || p.vol == 100))
-                }
-            };
-            if need && now - p.sent_at > 0.12 {
-                send_volume(&dcmd, id, p.vol);
-                p.sent_vol = Some(p.vol);
-                p.sent_at = now;
+            if let Some(v) = &voice {
+                v.set_gain(id, p.vol as f32 / 100.0);
+            }
+        }
+
+        if let Some(v) = &voice {
+            if v.talking() {
+                speaking.insert(me.user_id.clone());
             }
         }
 
@@ -560,9 +533,17 @@ async fn main() {
         draw_text("VocLobby", 14.0, y, 30.0, Color::new(0.5, 0.85, 1.0, 1.0));
         y += 24.0;
         let info = [
-            format!("Discord : {discord_status}"),
+            match &voice {
+                Some(v) => format!(
+                    "Micro   : {} (M)   [{}]   Audio : {}",
+                    if v.muted() { "COUPE" } else { "actif" },
+                    "|".repeat(((v.level() * 40.0) as usize).min(12)),
+                    v.status
+                ),
+                None => "Micro   : desactive (mode demo)".to_string(),
+            },
             format!("Serveur : {net_status}"),
-            format!("Salon   : {}", room.clone().unwrap_or_else(|| "-".into())),
+            format!("Salon   : {}", cfg.room),
             format!(
                 "Proximite : {} (P)   Portee {:.0}-{:.0}",
                 if proximity { "ON" } else { "OFF" },
@@ -576,7 +557,7 @@ async fn main() {
         }
         if demo {
             draw_text(
-                "MODE DEMO : bots, rien n'est envoye a Discord",
+                "MODE DEMO : bots, pas de reseau ni de voix",
                 14.0,
                 y + 6.0,
                 20.0,
@@ -614,7 +595,7 @@ async fn main() {
         }
 
         draw_text(
-            "ZQSD/WASD: bouger (Maj: courir) | clic droit + souris ou fleches G/D: camera | molette: zoom | P: proximite | F2: pixelise | Echap: quitter",
+            "ZQSD/WASD: bouger (Maj: courir) | clic droit + souris ou fleches G/D: camera | molette: zoom | M: couper micro | P: proximite | F2: pixelise | Echap: quitter",
             14.0,
             screen_height() - 12.0,
             16.0,
@@ -624,17 +605,13 @@ async fn main() {
         next_frame().await;
     }
 
-    // ================= sortie propre : on remet tous les volumes à 100
-    for (id, p) in peers.iter() {
-        if p.sent_vol.is_some() {
-            send_volume(&dcmd, id, 100);
-        }
+    // ================= sortie propre
+    if let Some(v) = &voice {
+        v.clear();
     }
-    std::thread::sleep(std::time::Duration::from_millis(250));
-    if let Some(tx) = &dcmd {
-        let _ = tx.send(DiscordCmd::Shutdown);
-    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
     if let Some(tx) = &ncmd {
+        let _ = tx.send(NetCmd::Leave);
         let _ = tx.send(NetCmd::Shutdown);
     }
 }

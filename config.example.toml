@@ -1,28 +1,21 @@
-# VocLobby - configuration
+# VocLobby - configuration (OPTIONNEL : sans ce fichier, tout marche deja)
 
-[discord]
-# Portail developpeur Discord -> ton application -> General Information
-client_id = ""
-# OAuth2 -> Client Secret (bouton "Reset Secret")
-client_secret = ""
-# Doit etre ajoute dans OAuth2 -> Redirects, exactement identique
-redirect_uri = "http://localhost"
+# Ton pseudo (par defaut : ton nom de session Windows)
+name = ""
+
+# Code du salon : deux personnes avec le meme code se retrouvent dans le meme lobby
+room = "general"
 
 [network]
-# Adresse du serveur relais (lobby-server)
 server = "wss://voclobby.onrender.com"
 
 [audio]
-# En dessous de cette distance : volume maximal
-near = 3.0
-# Au dessus de cette distance : silence
-far = 20.0
-# 1.0 = decroissance lineaire, >1 = plus rapide pres de la source
+near = 3.0        # en dessous : volume maximal
+far = 20.0        # au dessus : silence
 curve = 1.5
-# Volume a distance "near" (100 = normal Discord, max 200)
 max_volume = 100
+mic_gain = 1.0    # sensibilite du micro
 
 [display]
-# Rendu basse resolution pixelise (touche F2 en jeu)
 pixelate = false
 pixel_height = 360

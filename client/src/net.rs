@@ -24,16 +24,21 @@ pub enum NetCmd {
         yaw: f32,
         moving: bool,
     },
+    /// Trame audio PCM (voir voice.rs).
+    Audio(Vec<u8>),
     Shutdown,
 }
 
 pub enum NetEvent {
     Status(String),
     Msg(ServerMsg),
+    /// Trame audio relayée : [longueur id u8][id][PCM 16 bits LE].
+    Audio(Vec<u8>),
 }
 
 enum Action {
     Send(ClientMsg),
+    SendAudio(Vec<u8>),
     Nothing,
     Stop,
 }
@@ -72,6 +77,7 @@ fn apply(cmd: NetCmd, last_join: &mut Option<ClientMsg>) -> Action {
             Action::Send(ClientMsg::Leave)
         }
         NetCmd::Pos { x, z, yaw, moving } => Action::Send(ClientMsg::Pos { x, z, yaw, moving }),
+        NetCmd::Audio(b) => Action::SendAudio(b),
         NetCmd::Shutdown => Action::Stop,
     }
 }
@@ -169,6 +175,11 @@ fn session(
                             return Ended::Lost(e);
                         }
                     }
+                    Action::SendAudio(b) => {
+                        if let Err(e) = ws.send(Message::Binary(b)) {
+                            return Ended::Lost(e.to_string());
+                        }
+                    }
                     Action::Stop => return Ended::Shutdown,
                     Action::Nothing => {}
                 },
@@ -182,6 +193,9 @@ fn session(
                 if let Ok(msg) = serde_json::from_str::<ServerMsg>(&text) {
                     let _ = etx.send(NetEvent::Msg(msg));
                 }
+            }
+            Ok(Message::Binary(b)) => {
+                let _ = etx.send(NetEvent::Audio(b));
             }
             Ok(Message::Close(_)) => return Ended::Lost("serveur ferme".into()),
             Ok(_) => {}

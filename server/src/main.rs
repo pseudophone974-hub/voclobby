@@ -1,7 +1,7 @@
 //! Serveur relais de VocLobby.
 //!
-//! Une "room" = un salon vocal Discord (son channel_id). Le serveur ne fait que
-//! relayer les positions entre les joueurs d'une même room. Il ne touche jamais à l'audio.
+//! Une "room" = un code de salon. Le serveur relaie les positions et les trames audio
+//! entre les joueurs d'une même room (l'audio seulement aux joueurs proches).
 //!
 //! Usage : lobby-server [port]      (défaut 9002)
 
@@ -16,11 +16,20 @@ use std::thread;
 use std::time::Duration;
 use tungstenite::{accept, Error as WsError, Message};
 
+/// Ce qu'on envoie à un client : un message JSON ou une trame audio.
+enum Out {
+    Msg(ServerMsg),
+    Audio(Vec<u8>),
+}
+
 struct Peer {
     conn: u64,
     info: PeerInfo,
-    tx: Sender<ServerMsg>,
+    tx: Sender<Out>,
 }
+
+/// Distance max (au carré) à laquelle on relaie encore l'audio : au-delà, personne n'entend.
+const HEAR_SQ: f32 = 26.0 * 26.0;
 
 type Rooms = Arc<Mutex<HashMap<String, Vec<Peer>>>>;
 
@@ -67,7 +76,7 @@ fn handle(stream: TcpStream, rooms: Rooms, conn: u64) {
     // Lecture avec timeout court : on alterne lecture réseau / envoi des messages en attente.
     let _ = ws.get_ref().set_read_timeout(Some(Duration::from_millis(20)));
 
-    let (tx, rx) = channel::<ServerMsg>();
+    let (tx, rx) = channel::<Out>();
     let mut current_room: Option<String> = None;
     println!("[{addr}] connecté (conn {conn})");
 
@@ -78,6 +87,7 @@ fn handle(stream: TcpStream, rooms: Rooms, conn: u64) {
                     on_message(msg, conn, &tx, &rooms, &mut current_room);
                 }
             }
+            Ok(Message::Binary(b)) => on_audio(b, conn, &rooms, &current_room),
             Ok(Message::Close(_)) => break,
             Ok(_) => {}
             Err(WsError::Io(e)) if is_timeout(&e) => {}
@@ -86,9 +96,15 @@ fn handle(stream: TcpStream, rooms: Rooms, conn: u64) {
 
         loop {
             match rx.try_recv() {
-                Ok(msg) => {
-                    let json = serde_json::to_string(&msg).unwrap();
-                    if ws.send(Message::Text(json)).is_err() {
+                Ok(out) => {
+                    let sent = match out {
+                        Out::Msg(msg) => {
+                            let json = serde_json::to_string(&msg).unwrap();
+                            ws.send(Message::Text(json))
+                        }
+                        Out::Audio(b) => ws.send(Message::Binary(b)),
+                    };
+                    if sent.is_err() {
                         break 'main;
                     }
                 }
@@ -105,7 +121,7 @@ fn handle(stream: TcpStream, rooms: Rooms, conn: u64) {
 fn on_message(
     msg: ClientMsg,
     conn: u64,
-    tx: &Sender<ServerMsg>,
+    tx: &Sender<Out>,
     rooms: &Rooms,
     current_room: &mut Option<String>,
 ) {
@@ -134,10 +150,10 @@ fn on_message(
             list.retain(|p| p.info.user_id != user_id);
 
             let existing: Vec<PeerInfo> = list.iter().map(|p| p.info.clone()).collect();
-            let _ = tx.send(ServerMsg::Welcome { peers: existing });
+            let _ = tx.send(Out::Msg(ServerMsg::Welcome { peers: existing }));
 
             for p in list.iter() {
-                let _ = p.tx.send(ServerMsg::PeerJoined { peer: info.clone() });
+                let _ = p.tx.send(Out::Msg(ServerMsg::PeerJoined { peer: info.clone() }));
             }
             list.push(Peer {
                 conn,
@@ -167,16 +183,51 @@ fn on_message(
             if let Some(user_id) = my_id {
                 for p in list.iter() {
                     if p.conn != conn {
-                        let _ = p.tx.send(ServerMsg::PeerPos {
+                        let _ = p.tx.send(Out::Msg(ServerMsg::PeerPos {
                             user_id: user_id.clone(),
                             x,
                             z,
                             yaw,
                             moving,
-                        });
+                        }));
                     }
                 }
             }
+        }
+    }
+}
+
+/// Relaie une trame audio aux joueurs assez proches, en préfixant l'identifiant de l'émetteur.
+fn on_audio(data: Vec<u8>, conn: u64, rooms: &Rooms, current_room: &Option<String>) {
+    if data.is_empty() || data.len() > 4096 {
+        return;
+    }
+    let Some(room) = current_room.as_ref() else {
+        return;
+    };
+    let guard = rooms.lock().unwrap();
+    let Some(list) = guard.get(room) else {
+        return;
+    };
+    let Some(me) = list.iter().find(|p| p.conn == conn) else {
+        return;
+    };
+    let id = me.info.user_id.as_bytes();
+    if id.len() > 255 {
+        return;
+    }
+    let mut frame = Vec::with_capacity(1 + id.len() + data.len());
+    frame.push(id.len() as u8);
+    frame.extend_from_slice(id);
+    frame.extend_from_slice(&data);
+    for p in list.iter() {
+        if p.conn == conn {
+            continue;
+        }
+        let dx = p.info.x - me.info.x;
+        let dz = p.info.z - me.info.z;
+        if dx * dx + dz * dz <= HEAR_SQ {
+            let _ = p.tx.send(Out::Audio(frame.clone()));
         }
     }
 }
@@ -198,9 +249,9 @@ fn leave(conn: u64, rooms: &Rooms, current_room: &mut Option<String>) {
         });
         if let Some(user_id) = left_id {
             for p in list.iter() {
-                let _ = p.tx.send(ServerMsg::PeerLeft {
+                let _ = p.tx.send(Out::Msg(ServerMsg::PeerLeft {
                     user_id: user_id.clone(),
-                });
+                }));
             }
         }
         if list.is_empty() {
