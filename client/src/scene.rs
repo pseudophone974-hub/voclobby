@@ -182,7 +182,8 @@ impl Batch {
 
     /// Boîte de demi-dimensions `half`, tournée de `yaw` autour de l'axe Y.
     pub fn boxy(&mut self, center: Vec3, half: Vec3, yaw: f32, color: Color) {
-        if self.v.len() + 24 > 65000 {
+        // macroquad limite chaque appel de dessin (~5000 indices, ~10000 sommets)
+        if self.i.len() + 36 > 4800 || self.v.len() + 24 > 9000 {
             self.flush();
         }
         let (s, c) = yaw.sin_cos();
@@ -239,7 +240,42 @@ pub struct AvatarView {
 }
 
 pub struct World {
-    terrain: Mesh,
+    terrain: Vec<Mesh>,
+}
+
+/// Découpe une grille (n x n cases) en petits meshes : macroquad tronque les gros meshes.
+fn grid_meshes(n: usize, tile: usize, vert: &dyn Fn(usize, usize) -> Vertex) -> Vec<Mesh> {
+    let mut out = Vec::new();
+    let mut tj = 0;
+    while tj < n {
+        let mut ti = 0;
+        while ti < n {
+            let tw = tile.min(n - ti);
+            let th = tile.min(n - tj);
+            let mut vertices = Vec::with_capacity((tw + 1) * (th + 1));
+            for j in 0..=th {
+                for i in 0..=tw {
+                    vertices.push(vert(ti + i, tj + j));
+                }
+            }
+            let w = (tw + 1) as u16;
+            let mut indices: Vec<u16> = Vec::with_capacity(tw * th * 6);
+            for j in 0..th as u16 {
+                for i in 0..tw as u16 {
+                    let a = j * w + i;
+                    indices.extend_from_slice(&[a, a + 1, a + w + 1, a, a + w + 1, a + w]);
+                }
+            }
+            out.push(Mesh {
+                vertices,
+                indices,
+                texture: None,
+            });
+            ti += tile;
+        }
+        tj += tile;
+    }
+    out
 }
 
 fn hash01(i: i32, j: i32) -> f32 {
@@ -252,109 +288,69 @@ impl World {
         let n: usize = 64;
         let cell = 1.5f32;
         let ext = n as f32 * cell * 0.5;
-        let mut vertices: Vec<Vertex> = Vec::with_capacity((n + 1) * (n + 1));
-        for j in 0..=n {
-            for i in 0..=n {
-                let x = -ext + i as f32 * cell;
-                let z = -ext + j as f32 * cell;
-                let h = island_height(x, z);
-                let r = (x * x + z * z).sqrt();
+        let vert = |i: usize, j: usize| -> Vertex {
+            let x = -ext + i as f32 * cell;
+            let z = -ext + j as f32 * cell;
+            let h = island_height(x, z);
+            let r = (x * x + z * z).sqrt();
 
-                // normale par différences finies -> éclairage plat
-                let e = 0.75;
-                let nx = island_height(x - e, z) - island_height(x + e, z);
-                let nz = island_height(x, z - e) - island_height(x, z + e);
-                let ny = 2.0 * e;
-                let len = (nx * nx + ny * ny + nz * nz).sqrt();
-                let lit = ((nx * LIGHT[0] + ny * LIGHT[1] + nz * LIGHT[2]) / len).max(0.0);
-                let k = 0.62 + 0.38 * lit;
+            // normale par différences finies -> éclairage plat
+            let e = 0.75;
+            let nx = island_height(x - e, z) - island_height(x + e, z);
+            let nz = island_height(x, z - e) - island_height(x, z + e);
+            let ny = 2.0 * e;
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            let lit = ((nx * LIGHT[0] + ny * LIGHT[1] + nz * LIGHT[2]) / len).max(0.0);
+            let k = 0.62 + 0.38 * lit;
 
-                let noise = (hash01(i as i32, j as i32) - 0.5) * 0.10;
-                let base = if h > 0.72 && r < 13.5 {
-                    // herbe
-                    Color::new(0.34, 0.62, 0.27, 1.0)
-                } else if h > 0.08 {
-                    // sable sec
-                    Color::new(0.94, 0.85, 0.62, 1.0)
-                } else if h > -0.35 {
-                    // sable mouillé
-                    Color::new(0.80, 0.70, 0.50, 1.0)
-                } else {
-                    // fond marin
-                    let t = ((-h - 0.35) / 3.5).clamp(0.0, 1.0);
-                    lerp_color(Color::new(0.66, 0.66, 0.52, 1.0), Color::new(0.20, 0.32, 0.42, 1.0), t)
-                };
-                let mut c = Color::new(
-                    (base.r + noise) * k,
-                    (base.g + noise) * k,
-                    (base.b + noise) * k,
-                    1.0,
-                );
-                // le bord du monde se fond dans l'horizon
-                let edge = smooth((r - 40.0) / 8.0);
-                c = lerp_color(c, SKY, edge);
-                c.a = 1.0;
-                vertices.push(Vertex::new(x, h, z, 0.0, 0.0, c));
-            }
-        }
-        let mut indices: Vec<u16> = Vec::with_capacity(n * n * 6);
-        let w = (n + 1) as u16;
-        for j in 0..n as u16 {
-            for i in 0..n as u16 {
-                let a = j * w + i;
-                indices.extend_from_slice(&[a, a + 1, a + w + 1, a, a + w + 1, a + w]);
-            }
-        }
+            let noise = (hash01(i as i32, j as i32) - 0.5) * 0.10;
+            let base = if h > 0.72 && r < 13.5 {
+                Color::new(0.34, 0.62, 0.27, 1.0) // herbe
+            } else if h > 0.08 {
+                Color::new(0.94, 0.85, 0.62, 1.0) // sable sec
+            } else if h > -0.35 {
+                Color::new(0.80, 0.70, 0.50, 1.0) // sable mouillé
+            } else {
+                let t = ((-h - 0.35) / 3.5).clamp(0.0, 1.0); // fond marin
+                lerp_color(Color::new(0.66, 0.66, 0.52, 1.0), Color::new(0.20, 0.32, 0.42, 1.0), t)
+            };
+            let mut c = Color::new((base.r + noise) * k, (base.g + noise) * k, (base.b + noise) * k, 1.0);
+            // le bord du monde se fond dans l'horizon
+            c = lerp_color(c, SKY, smooth((r - 40.0) / 8.0));
+            c.a = 1.0;
+            Vertex::new(x, h, z, 0.0, 0.0, c)
+        };
         Self {
-            terrain: Mesh {
-                vertices,
-                indices,
-                texture: None,
-            },
+            terrain: grid_meshes(n, 16, &vert),
         }
     }
 
-    fn water_mesh(&self, t: f32, cam: Vec3) -> Mesh {
+    fn water_mesh(&self, t: f32, cam: Vec3) -> Vec<Mesh> {
         let n: usize = 48;
         let cell = 3.0f32;
         let ext = n as f32 * cell * 0.5;
         let shallow = Color::new(0.35, 0.86, 0.86, 0.55);
         let deep = Color::new(0.05, 0.30, 0.65, 0.90);
-        let mut vertices: Vec<Vertex> = Vec::with_capacity((n + 1) * (n + 1));
-        for j in 0..=n {
-            for i in 0..=n {
-                let x = -ext + i as f32 * cell;
-                let z = -ext + j as f32 * cell;
-                let y = WATER + 0.06 * (x * 0.5 + t * 1.5).sin() + 0.05 * (z * 0.6 - t * 1.2).sin();
-                let depth = -island_height(x, z);
-                let s = (1.0 - depth / 3.0).clamp(0.0, 1.0);
-                let mut c = lerp_color(deep, shallow, s * s);
-                // écume près du rivage
-                let foam = (1.0 - ((depth - 0.1).abs() / 0.35)).clamp(0.0, 1.0)
-                    * (0.55 + 0.45 * (t * 2.0 + x * 0.7 + z * 0.5).sin());
-                c = lerp_color(c, Color::new(1.0, 1.0, 1.0, 0.9), foam * 0.8);
-                // brouillard
-                let d = (vec3(x, y, z) - cam).length();
-                let f = ((d - 30.0) / 70.0).clamp(0.0, 0.7);
-                let a = c.a;
-                c = lerp_color(c, SKY, f);
-                c.a = a;
-                vertices.push(Vertex::new(x, y, z, 0.0, 0.0, c));
-            }
-        }
-        let mut indices: Vec<u16> = Vec::with_capacity(n * n * 6);
-        let w = (n + 1) as u16;
-        for j in 0..n as u16 {
-            for i in 0..n as u16 {
-                let a = j * w + i;
-                indices.extend_from_slice(&[a, a + 1, a + w + 1, a, a + w + 1, a + w]);
-            }
-        }
-        Mesh {
-            vertices,
-            indices,
-            texture: None,
-        }
+        let vert = |i: usize, j: usize| -> Vertex {
+            let x = -ext + i as f32 * cell;
+            let z = -ext + j as f32 * cell;
+            let y = WATER + 0.06 * (x * 0.5 + t * 1.5).sin() + 0.05 * (z * 0.6 - t * 1.2).sin();
+            let depth = -island_height(x, z);
+            let s = (1.0 - depth / 3.0).clamp(0.0, 1.0);
+            let mut c = lerp_color(deep, shallow, s * s);
+            // écume près du rivage
+            let foam = (1.0 - ((depth - 0.1).abs() / 0.35)).clamp(0.0, 1.0)
+                * (0.55 + 0.45 * (t * 2.0 + x * 0.7 + z * 0.5).sin());
+            c = lerp_color(c, Color::new(1.0, 1.0, 1.0, 0.9), foam * 0.8);
+            // brouillard
+            let d = (vec3(x, y, z) - cam).length();
+            let f = ((d - 30.0) / 70.0).clamp(0.0, 0.7);
+            let a = c.a;
+            c = lerp_color(c, SKY, f);
+            c.a = a;
+            Vertex::new(x, y, z, 0.0, 0.0, c)
+        };
+        grid_meshes(n, 16, &vert)
     }
 
     pub fn draw(&self, cam: &Camera3D, t: f32, me: &AvatarView, others: &[AvatarView]) {
@@ -374,7 +370,9 @@ impl World {
             texture: None,
         };
         draw_mesh(&sea_mesh);
-        draw_mesh(&self.terrain);
+        for m in &self.terrain {
+            draw_mesh(m);
+        }
 
         let mut b = Batch::new();
 
@@ -463,7 +461,9 @@ impl World {
         b.flush();
 
         // L'eau est transparente : dessinée en dernier
-        draw_mesh(&self.water_mesh(t, cp));
+        for m in &self.water_mesh(t, cp) {
+            draw_mesh(m);
+        }
     }
 }
 

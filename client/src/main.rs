@@ -599,7 +599,7 @@ async fn main() {
                 None => "Micro   : desactive (mode demo)".to_string(),
             },
             format!("Serveur : {net_status}"),
-            format!("Salon   : {}", cfg.room),
+            format!("Lobby   : {} (code du logiciel, sans lien avec Discord)", cfg.room),
             format!(
                 "Proximite : {} (P)   Portee {:.0}-{:.0}",
                 if proximity { "ON" } else { "OFF" },
