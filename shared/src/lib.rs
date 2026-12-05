@@ -15,6 +15,8 @@ pub struct PeerInfo {
     /// Couleur 0xRRGGBB du personnage.
     pub color: u32,
     pub x: f32,
+    #[serde(default)]
+    pub y: f32,
     pub z: f32,
     pub yaw: f32,
 }
@@ -32,6 +34,8 @@ pub enum ClientMsg {
     Leave,
     Pos {
         x: f32,
+        #[serde(default)]
+        y: f32,
         z: f32,
         yaw: f32,
         moving: bool,
@@ -49,6 +53,8 @@ pub enum ServerMsg {
     PeerPos {
         user_id: String,
         x: f32,
+        #[serde(default)]
+        y: f32,
         z: f32,
         yaw: f32,
         moving: bool,

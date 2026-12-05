@@ -17,5 +17,5 @@ max_volume = 100
 mic_gain = 1.0    # sensibilite du micro
 
 [display]
-pixelate = false
-pixel_height = 360
+pixelate = true
+pixel_height = 320

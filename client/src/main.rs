@@ -16,19 +16,24 @@ struct Me {
     name: String,
     color: u32,
     x: f32,
+    y: f32,
     z: f32,
     yaw: f32,
     moving: bool,
     anim: f32,
+    vy: f32,
+    grounded: bool,
 }
 
 struct Remote {
     name: String,
     color: u32,
     x: f32,
+    y: f32,
     z: f32,
     yaw: f32,
     tx: f32,
+    ty: f32,
     tz: f32,
     tyaw: f32,
     moving: bool,
@@ -45,9 +50,11 @@ impl Remote {
             name: i.name.clone(),
             color: i.color,
             x: i.x,
+            y: i.y,
             z: i.z,
             yaw: i.yaw,
             tx: i.x,
+            ty: i.y,
             tz: i.z,
             tyaw: i.yaw,
             moving: false,
@@ -166,11 +173,14 @@ async fn main() {
         user_id: if demo { "demo-me".into() } else { my_id.clone() },
         name: if demo { "Moi".into() } else { cfg.name.clone() },
         color: color_from_id(&if demo { "demo-me".to_string() } else { my_id.clone() }),
-        x: 0.0,
-        z: 10.0,
+        x: scene::SPAWN_X,
+        y: scene::ground_height(scene::SPAWN_X, scene::SPAWN_Z),
+        z: scene::SPAWN_Z,
         yaw: PI,
         moving: false,
         anim: 0.0,
+        vy: 0.0,
+        grounded: true,
     };
     let mut peers: HashMap<String, Remote> = HashMap::new();
     let mut speaking: HashSet<String> = HashSet::new();
@@ -184,6 +194,7 @@ async fn main() {
                 name: name.to_string(),
                 color: color_from_id(&id),
                 x: -8.0 + i as f32 * 8.0,
+                y: scene::ground_height(-8.0 + i as f32 * 8.0, -8.0),
                 z: -8.0,
                 yaw: 0.0,
             };
@@ -203,7 +214,7 @@ async fn main() {
     let mut last_mouse = mouse_position();
 
     let mut send_timer = 0.0f32;
-    let mut last_sent = (f32::MAX, f32::MAX, f32::MAX);
+    let mut last_sent = (f32::MAX, f32::MAX, f32::MAX, f32::MAX);
     let mut quitting = false;
 
     loop {
@@ -270,9 +281,10 @@ async fn main() {
                                 v.remove(&user_id);
                             }
                         }
-                        ServerMsg::PeerPos { user_id, x, z, yaw, moving } => {
+                        ServerMsg::PeerPos { user_id, x, y, z, yaw, moving } => {
                             if let Some(p) = peers.get_mut(&user_id) {
                                 p.tx = x;
+                                p.ty = y;
                                 p.tz = z;
                                 p.tyaw = yaw;
                                 p.moving = moving;
@@ -341,32 +353,68 @@ async fn main() {
         let mut mvz = fz * fwd + rz * rgt;
         let len = (mvx * mvx + mvz * mvz).sqrt();
         me.moving = len > 0.01;
+        let ground = scene::ground_height(me.x, me.z);
+        let floor = ground.max(scene::FLOAT);
+        let swimming = ground < scene::FLOAT + 0.05 && me.y <= floor + 0.3;
+        let wading = !swimming && ground < scene::WATER - 0.25 && me.y <= floor + 0.3;
         if me.moving {
             mvx /= len;
             mvz /= len;
-            let speed = if is_key_down(KeyCode::LeftShift) { 9.0 } else { 5.5 };
+            let speed = if swimming {
+                3.2
+            } else if wading {
+                4.0
+            } else if is_key_down(KeyCode::LeftShift) {
+                9.0
+            } else {
+                5.5
+            };
             let (nx, nz) = scene::collide(me.x + mvx * speed * dt, me.z + mvz * speed * dt);
             me.x = nx;
             me.z = nz;
             me.yaw = lerp_angle(me.yaw, mvx.atan2(mvz), (dt * 14.0).min(1.0));
-            me.anim += dt * 10.0;
+            me.anim += dt * if swimming { 6.0 } else { 10.0 };
         }
+
+        // saut + gravité (l'eau profonde sert de sol : on flotte)
+        if me.grounded && is_key_pressed(KeyCode::Space) {
+            me.vy = if swimming { 6.0 } else { 8.0 };
+            me.grounded = false;
+        }
+        let floor = scene::ground_height(me.x, me.z).max(scene::FLOAT);
+        me.vy -= 22.0 * dt;
+        me.y += me.vy * dt;
+        if me.y <= floor {
+            me.y = floor;
+            me.vy = 0.0;
+            me.grounded = true;
+        } else if me.grounded && me.y - floor < 0.25 && me.vy <= 0.0 {
+            me.y = floor;
+            me.vy = 0.0;
+        } else {
+            me.grounded = false;
+        }
+        let me_swimming = scene::ground_height(me.x, me.z) < scene::FLOAT + 0.05
+            && me.y <= scene::FLOAT + 0.3;
+        let me_airborne = !me.grounded;
 
         // ================= envoi de la position (20 Hz max, 1 Hz au repos)
         send_timer += dt;
         let changed = (me.x - last_sent.0).abs() > 0.01
             || (me.z - last_sent.1).abs() > 0.01
-            || (me.yaw - last_sent.2).abs() > 0.02;
+            || (me.yaw - last_sent.2).abs() > 0.02
+            || (me.y - last_sent.3).abs() > 0.02;
         if (changed && send_timer > 0.05) || send_timer > 1.0 {
             if let Some(tx) = &ncmd {
                 let _ = tx.send(NetCmd::Pos {
                     x: me.x,
+                    y: me.y,
                     z: me.z,
                     yaw: me.yaw,
                     moving: me.moving,
                 });
             }
-            last_sent = (me.x, me.z, me.yaw);
+            last_sent = (me.x, me.z, me.yaw, me.y);
             send_timer = 0.0;
         }
 
@@ -377,8 +425,8 @@ async fn main() {
                     Some(g) => g,
                     None => {
                         let g = (
-                            macroquad::rand::gen_range(-15.0f32, 15.0),
-                            macroquad::rand::gen_range(-15.0f32, 15.0),
+                            macroquad::rand::gen_range(-30.0f32, 30.0),
+                            macroquad::rand::gen_range(-30.0f32, 30.0),
                         );
                         p.goal = Some(g);
                         g
@@ -397,6 +445,7 @@ async fn main() {
                     p.tyaw = dx.atan2(dz);
                     p.moving = true;
                 }
+                p.ty = scene::ground_height(p.tx, p.tz).max(scene::FLOAT);
             }
         }
 
@@ -408,6 +457,7 @@ async fn main() {
             }
             let k = (dt * 12.0).min(1.0);
             p.x += (p.tx - p.x) * k;
+            p.y += (p.ty - p.y) * k;
             p.z += (p.tz - p.z) * k;
             p.yaw = lerp_angle(p.yaw, p.tyaw, (dt * 10.0).min(1.0));
             if p.moving {
@@ -441,14 +491,13 @@ async fn main() {
         }
 
         // ================= caméra
-        let cx = (me.x + cam_yaw.sin() * cam_pitch.cos() * cam_dist)
-            .clamp(-scene::HALF + 0.6, scene::HALF - 0.6);
-        let cz = (me.z + cam_yaw.cos() * cam_pitch.cos() * cam_dist)
-            .clamp(-scene::HALF + 0.6, scene::HALF - 0.6);
-        let cy = 1.3 + cam_pitch.sin() * cam_dist;
+        let cx = me.x + cam_yaw.sin() * cam_pitch.cos() * cam_dist;
+        let cz = me.z + cam_yaw.cos() * cam_pitch.cos() * cam_dist;
+        let cy = (me.y + 1.3 + cam_pitch.sin() * cam_dist)
+            .max(scene::island_height(cx, cz).max(scene::WATER) + 0.6);
         let mut cam = Camera3D {
             position: vec3(cx, cy, cz),
-            target: vec3(me.x, 1.3, me.z),
+            target: vec3(me.x, me.y + 1.3, me.z),
             up: vec3(0.0, 1.0, 0.0),
             fovy: 60.0f32.to_radians(),
             ..Default::default()
@@ -457,18 +506,25 @@ async fn main() {
         // ================= rendu 3D
         let me_view = AvatarView {
             x: me.x,
+            y: me.y,
             z: me.z,
             yaw: me.yaw,
             color: me.color,
             moving: me.moving,
             anim: me.anim,
             speaking: speaking.contains(&me.user_id),
+            swimming: me_swimming,
+            airborne: me_airborne,
         };
         let others: Vec<AvatarView> = peers
             .iter()
             .map(|(id, p)| AvatarView {
                 x: p.x,
+                y: p.y,
                 z: p.z,
+                swimming: scene::ground_height(p.x, p.z) < scene::FLOAT + 0.05
+                    && p.y <= scene::FLOAT + 0.3,
+                airborne: p.y > scene::ground_height(p.x, p.z).max(scene::FLOAT) + 0.2,
                 yaw: p.yaw,
                 color: p.color,
                 moving: p.moving,
@@ -513,11 +569,11 @@ async fn main() {
         }
 
         // ================= HUD (pseudos au-dessus des têtes)
-        if let Some(p) = scene::project(&cam, vec3(me.x, 2.3, me.z)) {
+        if let Some(p) = scene::project(&cam, vec3(me.x, me.y + 2.3, me.z)) {
             draw_label(&ascii(&me.name), p.x, p.y, 20.0, Color::new(0.7, 1.0, 0.8, 1.0));
         }
         for (id, p) in peers.iter() {
-            if let Some(s) = scene::project(&cam, vec3(p.x, 2.3, p.z)) {
+            if let Some(s) = scene::project(&cam, vec3(p.x, p.y + 2.3, p.z)) {
                 let label = format!("{} ({}%)", ascii(&p.name), p.vol);
                 let col = if speaking.contains(id) {
                     Color::new(0.4, 1.0, 0.5, 1.0)
@@ -595,7 +651,7 @@ async fn main() {
         }
 
         draw_text(
-            "ZQSD/WASD: bouger (Maj: courir) | clic droit + souris ou fleches G/D: camera | molette: zoom | M: couper micro | P: proximite | F2: pixelise | Echap: quitter",
+            "ZQSD/WASD: bouger (Maj: courir) | Espace: sauter | nage dans l'eau | clic droit + souris ou fleches G/D: camera | molette: zoom | M: couper micro | P: proximite | F2: pixelise | Echap: quitter",
             14.0,
             screen_height() - 12.0,
             16.0,

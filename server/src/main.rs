@@ -139,7 +139,8 @@ fn on_message(
                 name,
                 color,
                 x: 0.0,
-                z: 10.0,
+                y: 1.0,
+                z: 8.0,
                 yaw: 0.0,
             };
 
@@ -163,7 +164,7 @@ fn on_message(
             *current_room = Some(room);
         }
         ClientMsg::Leave => leave(conn, rooms, current_room),
-        ClientMsg::Pos { x, z, yaw, moving } => {
+        ClientMsg::Pos { x, y, z, yaw, moving } => {
             let Some(room) = current_room.as_ref() else {
                 return;
             };
@@ -175,6 +176,7 @@ fn on_message(
             for p in list.iter_mut() {
                 if p.conn == conn {
                     p.info.x = x;
+                    p.info.y = y;
                     p.info.z = z;
                     p.info.yaw = yaw;
                     my_id = Some(p.info.user_id.clone());
@@ -186,6 +188,7 @@ fn on_message(
                         let _ = p.tx.send(Out::Msg(ServerMsg::PeerPos {
                             user_id: user_id.clone(),
                             x,
+                            y,
                             z,
                             yaw,
                             moving,

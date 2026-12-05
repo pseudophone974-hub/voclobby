@@ -55,8 +55,8 @@ pub struct DisplayCfg {
 impl Default for DisplayCfg {
     fn default() -> Self {
         Self {
-            pixelate: false,
-            pixel_height: 360,
+            pixelate: true,
+            pixel_height: 320,
         }
     }
 }

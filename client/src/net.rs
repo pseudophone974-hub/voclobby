@@ -20,6 +20,7 @@ pub enum NetCmd {
     Leave,
     Pos {
         x: f32,
+        y: f32,
         z: f32,
         yaw: f32,
         moving: bool,
@@ -76,7 +77,9 @@ fn apply(cmd: NetCmd, last_join: &mut Option<ClientMsg>) -> Action {
             *last_join = None;
             Action::Send(ClientMsg::Leave)
         }
-        NetCmd::Pos { x, z, yaw, moving } => Action::Send(ClientMsg::Pos { x, z, yaw, moving }),
+        NetCmd::Pos { x, y, z, yaw, moving } => {
+            Action::Send(ClientMsg::Pos { x, y, z, yaw, moving })
+        }
         NetCmd::Audio(b) => Action::SendAudio(b),
         NetCmd::Shutdown => Action::Stop,
     }
