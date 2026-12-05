@@ -1,0 +1,28 @@
+# VocLobby - configuration
+
+[discord]
+# Portail developpeur Discord -> ton application -> General Information
+client_id = ""
+# OAuth2 -> Client Secret (bouton "Reset Secret")
+client_secret = ""
+# Doit etre ajoute dans OAuth2 -> Redirects, exactement identique
+redirect_uri = "http://localhost"
+
+[network]
+# Adresse du serveur relais (lobby-server)
+server = "wss://REMPLACE-PAR-TON-ADRESSE.onrender.com"
+
+[audio]
+# En dessous de cette distance : volume maximal
+near = 3.0
+# Au dessus de cette distance : silence
+far = 20.0
+# 1.0 = decroissance lineaire, >1 = plus rapide pres de la source
+curve = 1.5
+# Volume a distance "near" (100 = normal Discord, max 200)
+max_volume = 100
+
+[display]
+# Rendu basse resolution pixelise (touche F2 en jeu)
+pixelate = false
+pixel_height = 360
