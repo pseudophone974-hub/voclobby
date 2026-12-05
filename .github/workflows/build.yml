@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -25,3 +28,11 @@ jobs:
         with:
           name: VocLobby-windows
           path: dist
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: VocLobby (derniere version)
+          files: |
+            dist/VocLobby.exe
+            dist/config.toml
