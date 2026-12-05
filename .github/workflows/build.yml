@@ -1,0 +1,27 @@
+name: Build Windows
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test -p lobby-shared
+      - name: Build client
+        run: cargo build --release -p lobby-client
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/lobby-client.exe dist/VocLobby.exe
+          Copy-Item config.example.toml dist/config.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VocLobby-windows
+          path: dist
